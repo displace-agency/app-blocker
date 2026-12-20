@@ -42,7 +42,7 @@ enum L10n {
         static let empty = "No schedules. Add one to auto-lock on a weekly routine."
         static let add = "Add schedule"
         static let outsideHours = "Outside scheduled hours — sites are open."
-        static let note = "When schedules exist, blocking is active only during their windows. Focus sessions and the blocklist still apply."
+        static let note = "Schedules auto-relock FocusGuard when their window starts. Blocking stays active outside scheduled windows."
     }
 
     enum Unlock {

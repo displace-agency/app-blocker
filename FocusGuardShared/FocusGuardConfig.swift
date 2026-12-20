@@ -269,7 +269,7 @@ public struct CommandMessage: Codable, Sendable {
 }
 
 /// Stable error codes returned by the daemon in a CommandResponse.
-public enum CommandError: String, Codable, Sendable {
+public enum CommandError: String, Codable, Sendable, Error {
     case unauthorized
     case budgetExhausted = "budget_exhausted"
     case lockedState = "locked_state"

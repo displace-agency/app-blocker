@@ -75,4 +75,25 @@ public enum ScheduleMath {
         }
         return candidates.min()
     }
+
+    /// Weekly minute slots (`0..<(7 * 1440)`) covered by any valid schedule in `schedules`.
+    /// Slot index is `(isoWeekday - 1) * 1440 + minuteOfDay`.
+    public static func coveredMinutes(_ schedules: [Schedule]) -> Set<Int> {
+        var slots = Set<Int>()
+        for s in schedules where isValid(s) {
+            guard let start = minutes(from: s.start), let end = minutes(from: s.end) else { continue }
+            for day in s.days {
+                let dayBase = (day - 1) * 1440
+                if start < end {
+                    for m in start..<end { slots.insert(dayBase + m) }
+                } else {
+                    for m in start..<1440 { slots.insert(dayBase + m) }
+                    let nextDay = day == 7 ? 1 : day + 1
+                    let nextBase = (nextDay - 1) * 1440
+                    for m in 0..<end { slots.insert(nextBase + m) }
+                }
+            }
+        }
+        return slots
+    }
 }

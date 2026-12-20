@@ -168,8 +168,9 @@ final class Daemon {
                     pendingDeadline = now.addingTimeInterval(Double(effectiveDelay) - max(0, elapsed))
                 }
             } else {
-                // Baseline: always-on unless schedules exist and we're outside a window.
-                let baselineLocked = config.schedules.isEmpty || scheduleActive
+                // Baseline stays locked even when schedules exist: adding a first schedule
+                // must never unblock sites outside its window (schedules auto-relock on rising edge).
+                let baselineLocked = LockPolicy.baselineLocked(schedules: config.schedules, scheduleActive: scheduleActive)
                 status = baselineLocked ? .locked : .unlocked
                 shouldBlock = baselineLocked
             }
@@ -292,8 +293,10 @@ final class Daemon {
         case .startSession:
             guard let raw = msg.argument, let mins = Int(raw) else { return fail(.invalidArgument) }
             let clamped = min(FocusGuardConfig.maxSessionMinutes, max(FocusGuardConfig.minSessionMinutes, mins))
-            startSession(minutes: clamped)
-            return ok()
+            switch startOrExtendSession(minutes: clamped) {
+            case .success: return ok()
+            case .failure(let e): return fail(e)
+            }
         case .addDomain:
             guard let arg = msg.argument else { return fail(.invalidArgument) }
             switch DomainValidation.clean(arg) {
@@ -328,12 +331,23 @@ final class Daemon {
             return ok()
         case .addSchedule:
             guard let arg = msg.argument, let data = arg.data(using: .utf8),
-                  let sched = try? JSONDecoder().decode(Schedule.self, from: data),
-                  ScheduleMath.isValid(sched) else { return fail(.invalidArgument) }
-            mutateSchedules { $0.removeAll { $0.id == sched.id }; $0.append(sched) }
-            return ok()
+                  let sched = try? JSONDecoder().decode(Schedule.self, from: data) else { return fail(.invalidArgument) }
+            switch LockPolicy.addSchedule(
+                existing: config.schedules,
+                adding: sched,
+                earnedUnlock: earnedUnlock(current),
+                sessionActive: sessionActive
+            ) {
+            case .success(let updated):
+                mutateSchedules { $0 = updated }
+                return ok()
+            case .failure(let e):
+                log("addSchedule refused (\(e.rawValue)) for id '\(sched.id)'")
+                return fail(e)
+            }
         case .removeSchedule:
             guard earnedUnlock(current) else { return fail(.lockedState) }
+            if sessionActive { return fail(.sessionActive) }
             guard let id = msg.argument else { return fail(.invalidArgument) }
             mutateSchedules { $0.removeAll { $0.id == id } }
             return ok()
@@ -342,43 +356,45 @@ final class Daemon {
 
     // MARK: - Focus session
 
-    private struct SessionInfo: Codable {
-        var startWall: Double
-        var endWall: Double
-        var bootId: String
-        var endMonotonic: UInt64
-        var minutes: Int
-    }
-
-    private func startSession(minutes: Int) {
+    private func startOrExtendSession(minutes: Int) -> Result<Void, CommandError> {
         let now = Date().timeIntervalSince1970
-        let info = SessionInfo(
-            startWall: now,
-            endWall: now + Double(minutes * 60),
+        let nowMono = Daemon.monotonicNanos()
+        let transition = LockPolicy.startOrExtendSession(
+            existing: readSessionInfo(),
+            minutes: minutes,
+            nowWall: now,
             bootId: cachedBootId,
-            endMonotonic: Daemon.monotonicNanos() + UInt64(minutes) * 60 * 1_000_000_000,
-            minutes: minutes
+            nowMonotonic: nowMono
         )
-        if let data = try? JSONEncoder().encode(info) {
-            AtomicFile.write(data, to: sessionFile, mode: 0o644, owner: 0, group: 0)
+        switch transition {
+        case .failure(let error):
+            log("Focus session start refused (\(error.rawValue)): requested \(minutes) min does not extend active session")
+            return .failure(error)
+        case .success(let result):
+            if let data = try? JSONEncoder().encode(result.state) {
+                AtomicFile.write(data, to: sessionFile, mode: 0o644, owner: 0, group: 0)
+            }
+            deleteFile(unlockFile); deleteFile(cooldownFile)
+            if result.extended {
+                log("Focus session extended to \(minutes) min from now (total \(result.state.minutes) min, uncancellable)")
+            } else {
+                stats.recordSessionStarted(today: Daemon.todayString())
+                log("Focus session started: \(minutes) min (uncancellable)")
+            }
+            return .success(())
         }
-        deleteFile(unlockFile); deleteFile(cooldownFile)
-        stats.recordSessionStarted(today: Daemon.todayString())
-        log("Focus session started: \(minutes) min (uncancellable)")
     }
 
-    private func readSessionInfo() -> SessionInfo? {
+    private func readSessionInfo() -> SessionState? {
         guard let data = FileManager.default.contents(atPath: sessionFile),
-              let info = try? JSONDecoder().decode(SessionInfo.self, from: data) else { return nil }
+              let info = try? JSONDecoder().decode(SessionState.self, from: data) else { return nil }
         return info
     }
 
     /// Active if the wall clock OR the monotonic clock says so (whichever is
     /// later). Clock rewinds can only extend a session, never shorten it.
-    private func isSessionActive(_ s: SessionInfo, now: Date, nowMono: UInt64) -> Bool {
-        let wallActive = now.timeIntervalSince1970 < s.endWall
-        let monoActive = s.bootId == cachedBootId && nowMono < s.endMonotonic
-        return wallActive || monoActive
+    private func isSessionActive(_ s: SessionState, now: Date, nowMono: UInt64) -> Bool {
+        LockPolicy.isSessionActive(s, nowWall: now.timeIntervalSince1970, bootId: cachedBootId, nowMonotonic: nowMono)
     }
 
     // MARK: - Schedules / config
